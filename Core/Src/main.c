@@ -24,20 +24,28 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
 #include "ssd1306.h"
 #include "ssd1306_fonts.h"
 #include "ds1307.h"
+#include "ds18b20.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum {
+  TEMP_WAITING = 0,
+  TEMP_OK,
+  TEMP_ERR
+} TempStatus_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define FORCE_SET_RTC_TIME  0
-#define CLOCK_POLL_MS       200U
+#define FORCE_SET_RTC_TIME   0
+#define CLOCK_POLL_MS        200U
+#define DS18B20_CONV_WAIT_MS 800U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -56,7 +64,7 @@ void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 static void Clock_Init(void);
 static HAL_StatusTypeDef Clock_ReadTime(DS1307_DateTime_t *dt);
-static void Clock_UpdateDisplay(const DS1307_DateTime_t *dt);
+static void Clock_UpdateDisplay(const DS1307_DateTime_t *dt, int16_t temp_x10, TempStatus_t temp_status);
 static void Clock_ShowError(const char *msg);
 /* USER CODE END PFP */
 
@@ -97,37 +105,61 @@ int main(void)
   MX_I2C1_Init();
   MX_I2C3_Init();
   /* USER CODE BEGIN 2 */
-  /* USER CODE BEGIN 2 */
-    Clock_Init();
+  Clock_Init();
 
-    DS1307_DateTime_t current_time = {0};
-    uint8_t last_second = 0xFFU;
-    uint32_t last_poll_tick = 0U;
-    /* USER CODE END 2 */
+  DS1307_DateTime_t current_time = {0};
+  uint8_t last_second = 0xFFU;
+  uint32_t last_poll_tick = 0U;
 
-    /* Infinite loop */
-    /* USER CODE BEGIN WHILE */
-    while (1)
-    {
-      uint32_t now = HAL_GetTick();
-      if ((now - last_poll_tick) >= CLOCK_POLL_MS) {
-        last_poll_tick = now;
+  int16_t temp_x10 = 0;
+  TempStatus_t temp_status = TEMP_WAITING;
+  bool ds18b20_conv_started = DS18B20_StartConversion();
+  uint32_t ds18b20_conv_tick = HAL_GetTick();
+  if (!ds18b20_conv_started) {
+    temp_status = TEMP_ERR;
+  }
+  /* USER CODE END 2 */
 
-        if (Clock_ReadTime(&current_time) == HAL_OK) {
-          if (current_time.seconds != last_second) {
-            last_second = current_time.seconds;
-            Clock_UpdateDisplay(&current_time);
-            HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    uint32_t now = HAL_GetTick();
+    if ((now - last_poll_tick) >= CLOCK_POLL_MS) {
+      last_poll_tick = now;
+
+      if (Clock_ReadTime(&current_time) == HAL_OK) {
+        if (current_time.seconds != last_second) {
+          last_second = current_time.seconds;
+
+          if (!ds18b20_conv_started) {
+            ds18b20_conv_started = DS18B20_StartConversion();
+            ds18b20_conv_tick = now;
+            if (!ds18b20_conv_started) {
+              temp_status = TEMP_ERR;
+            }
+          } else if ((now - ds18b20_conv_tick) >= DS18B20_CONV_WAIT_MS) {
+            if (DS18B20_ReadTemperature(&temp_x10)) {
+              temp_status = TEMP_OK;
+            } else {
+              temp_status = TEMP_ERR;
+            }
+            ds18b20_conv_started = DS18B20_StartConversion();
+            ds18b20_conv_tick = now;
           }
-        } else {
-          Clock_ShowError("DS1307 I2C ERR");
-        }
-      }
-      /* USER CODE END WHILE */
 
-      /* USER CODE BEGIN 3 */
+          Clock_UpdateDisplay(&current_time, temp_x10, temp_status);
+          HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+        }
+      } else {
+        Clock_ShowError("DS1307 I2C ERR");
+      }
     }
-    /* USER CODE END 3 */
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+  }
+  /* USER CODE END 3 */
 }
 
 /**
@@ -178,9 +210,11 @@ void SystemClock_Config(void)
 /* USER CODE BEGIN 4 */
 static void Clock_Init(void) {
   ssd1306_Init();
+  DS18B20_Init();
+
   ssd1306_Fill(Black);
   ssd1306_SetCursor(18, 26);
-  ssd1306_WriteString("Init RTC...", Font_7x10, White);
+  ssd1306_WriteString((char *)"Init RTC...", Font_7x10, White);
   ssd1306_UpdateScreen();
 
   if (DS1307_Init(&hi2c1) != HAL_OK) {
@@ -191,11 +225,11 @@ static void Clock_Init(void) {
   /* Виставляємо час, якщо увімкнено FORCE_SET_RTC_TIME або осцилятор DS1307 зупинений (CH=1) */
   if (FORCE_SET_RTC_TIME || !DS1307_IsRunning(&hi2c1)) {
     DS1307_DateTime_t init_dt = {
-        .hours       = 20,
-        .minutes     = 37,
+        .hours       = 23,
+        .minutes     = 0,
         .seconds     = 0,
-        .day_of_week = 5,    /* 5 = Fri */
-        .date        = 11,
+        .day_of_week = 7,    /* 7 = Sun */
+        .date        = 13,
         .month       = 12,
         .year        = 2026
     };
@@ -207,27 +241,65 @@ static HAL_StatusTypeDef Clock_ReadTime(DS1307_DateTime_t *dt) {
   return DS1307_GetDateTime(&hi2c1, dt);
 }
 
-static void Clock_UpdateDisplay(const DS1307_DateTime_t *dt) {
-  char time_buf[16];
+static void Clock_UpdateDisplay(const DS1307_DateTime_t *dt, int16_t temp_x10, TempStatus_t temp_status) {
+  static const char spinner_chars[4] = {'|', '/', '-', '\\'};
   char date_buf[20];
+  char hm_buf[8];
+  char sec_buf[6];
+  char temp_buf[16];
+  char spin_buf[2] = {spinner_chars[dt->seconds % 4U], '\0'};
 
-  snprintf(time_buf, sizeof(time_buf), "%02u:%02u:%02u",
-           dt->hours, dt->minutes, dt->seconds);
   snprintf(date_buf, sizeof(date_buf), "%s %02u.%02u.%04u",
            DS1307_GetDayName(dt->day_of_week), dt->date, dt->month, dt->year);
+  snprintf(hm_buf, sizeof(hm_buf), "%02u:%02u", dt->hours, dt->minutes);
+  snprintf(sec_buf, sizeof(sec_buf), ":%02u", dt->seconds);
 
   ssd1306_Fill(Black);
 
-  /* Час по центру: 8 символів * 11px = 88px -> X = (128 - 88) / 2 = 20 */
-  ssd1306_SetCursor(20, 12);
-  ssd1306_WriteString(time_buf, Font_11x18, White);
-
-  /* Розділювальна лінія */
-  ssd1306_Line(8, 36, 120, 36, White);
-
-  /* Дата по центру: 14 символів * 7px = 98px -> X = (128 - 98) / 2 = 15 */
-  ssd1306_SetCursor(15, 44);
+  /* 1. Верхній рядок у стилі Casio: дата + розділювальна лінія */
+  ssd1306_SetCursor(15, 1);
   ssd1306_WriteString(date_buf, Font_7x10, White);
+  ssd1306_Line(0, 12, 127, 12, White);
+
+  /* 2. Основний час: великі жирні HH:MM і менші :SS праворуч */
+  ssd1306_SetCursor(4, 16);
+  ssd1306_WriteString(hm_buf, Font_16x26, White);
+  ssd1306_SetCursor(88, 23);
+  ssd1306_WriteString(sec_buf, Font_11x18, White);
+
+  /* 3. Прогрес-бар секунд (0..59 с -> 0..118 пікселів) */
+  ssd1306_DrawRectangle(4, 45, 123, 49, White);
+  uint8_t fill_w = (uint8_t)(((uint16_t)dt->seconds * 118U) / 59U);
+  if (fill_w > 0U) {
+    ssd1306_Line(5, 46, (uint8_t)(4U + fill_w), 46, White);
+    ssd1306_Line(5, 47, (uint8_t)(4U + fill_w), 47, White);
+    ssd1306_Line(5, 48, (uint8_t)(4U + fill_w), 48, White);
+  }
+
+  /* 4. Нижній рядок: температура з DS18B20 + спінер */
+  if (temp_status == TEMP_OK) {
+    const char *sign = (temp_x10 < 0) ? "-" : "";
+    int16_t abs_t = (temp_x10 < 0) ? (int16_t)(-temp_x10) : temp_x10;
+    snprintf(temp_buf, sizeof(temp_buf), "T: %s%d.%d", sign, abs_t / 10, abs_t % 10);
+
+    ssd1306_SetCursor(4, 53);
+    ssd1306_WriteString(temp_buf, Font_7x10, White);
+
+    /* Знак градуса малюємо колом, бо в ASCII-шрифті його немає */
+    uint8_t deg_x = (uint8_t)(4U + (strlen(temp_buf) * 7U) + 2U);
+    ssd1306_DrawCircle(deg_x, 55, 1, White);
+    ssd1306_SetCursor((uint8_t)(deg_x + 3U), 53);
+    ssd1306_WriteString((char *)"C", Font_7x10, White);
+  } else if (temp_status == TEMP_WAITING) {
+    ssd1306_SetCursor(4, 53);
+    ssd1306_WriteString((char *)"T: --.-", Font_7x10, White);
+  } else {
+    ssd1306_SetCursor(4, 53);
+    ssd1306_WriteString((char *)"T: ERR", Font_7x10, White);
+  }
+
+  ssd1306_SetCursor(116, 53);
+  ssd1306_WriteString(spin_buf, Font_7x10, White);
 
   ssd1306_UpdateScreen();
 }
